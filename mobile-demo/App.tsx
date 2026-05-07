@@ -36,10 +36,12 @@ import { DemoMap, MapPoint } from "./src/DemoMap";
 import {
   PROGRAM_ID,
   completeRide,
+  deriveRidePda,
   fetchRideAccount,
   fundDemoWallet,
   requestRide,
   shortAddress,
+  verifySignature,
 } from "./src/solana";
 
 type Role = "passenger" | "driver";
@@ -181,6 +183,41 @@ function PlacePicker({
   );
 }
 
+function SignatureProof({
+  label,
+  signature,
+  onCopy,
+  onVerify,
+}: {
+  label: string;
+  signature?: string;
+  onCopy: (signature: string) => void;
+  onVerify: (signature: string, label: string) => void;
+}) {
+  if (!signature) return null;
+
+  return (
+    <View style={styles.signatureBox}>
+      <View style={styles.rowBetween}>
+        <Text style={styles.sectionLabel}>{label}</Text>
+        <View style={styles.signatureActions}>
+          <Pressable style={styles.iconTextButton} onPress={() => onCopy(signature)}>
+            <Ionicons name="copy" size={14} color="#6d28d9" />
+            <Text style={styles.iconTextButtonText}>Copy</Text>
+          </Pressable>
+          <Pressable style={styles.iconTextButton} onPress={() => onVerify(signature, label)}>
+            <Ionicons name="shield-checkmark" size={14} color="#6d28d9" />
+            <Text style={styles.iconTextButtonText}>Verify RPC</Text>
+          </Pressable>
+        </View>
+      </View>
+      <Text selectable style={styles.signatureText}>
+        {signature}
+      </Text>
+    </View>
+  );
+}
+
 export default function App() {
   const [fontsLoaded] = useFonts({
     [FONT.regular]: require("./assets/fonts/HKGrotesk-Regular.ttf"),
@@ -208,6 +245,10 @@ export default function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [networkOpen, setNetworkOpen] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
+  const [walletReady, setWalletReady] = useState(false);
+
+  // Max age for ride requests (10 minutes) — older rides are considered stale
+  const RIDE_MAX_AGE_MS = 10 * 60 * 1000;
 
   const connection = useMemo(() => new Connection(rpcUrl.trim(), "confirmed"), [rpcUrl]);
   const gun = useMemo(() => makeGun(relayUrl.trim()), [relayUrl]);
@@ -218,7 +259,12 @@ export default function App() {
 
   const wallet = role === "passenger" ? passengerWallet : driverWallet;
   const balance = role === "passenger" ? passengerBalance : driverBalance;
-  const openRides = rides.filter((ride) => ride.status !== "completed");
+  // Filter out completed rides AND stale rides (older than RIDE_MAX_AGE_MS)
+  const openRides = rides.filter((ride) => {
+    if (ride.status === "completed") return false;
+    if (Date.now() - ride.createdAt > RIDE_MAX_AGE_MS) return false;
+    return true;
+  });
   const routeKm = distanceKm(pickupPlace, destinationPlace);
   const driverDistance = selectedRide
     ? distanceKm(DRIVER_POINT, { lat: selectedRide.pickupLat, lng: selectedRide.pickupLng })
@@ -241,6 +287,34 @@ export default function App() {
       // RPC can be offline before localnet starts; keep the UI usable.
     }
   }, [connection, driverWallet.publicKey, passengerWallet.publicKey]);
+
+  // Auto-airdrop both wallets on first mount so transactions don't fail
+  useEffect(() => {
+    let cancelled = false;
+    async function bootstrap() {
+      try {
+        // Airdrop passenger (3 SOL) and driver (1 SOL) in parallel
+        await Promise.all([
+          fundDemoWallet(connection, passengerWallet.publicKey, 3),
+          fundDemoWallet(connection, driverWallet.publicKey, 1),
+        ]);
+        if (!cancelled) {
+          pushLog("Auto-airdrop: passenger 3 SOL, driver 1 SOL.");
+          setWalletReady(true);
+          await refreshBalances();
+        }
+      } catch {
+        // RPC offline — user can manually airdrop later
+        if (!cancelled) {
+          pushLog("Auto-airdrop gagal (RPC offline?). Airdrop manual.");
+          setWalletReady(true);
+          await refreshBalances();
+        }
+      }
+    }
+    bootstrap();
+    return () => { cancelled = true; };
+  }, []); // Run once on mount
 
   useEffect(() => {
     refreshBalances();
@@ -305,8 +379,67 @@ export default function App() {
 
   async function createRide() {
     await runTask("Find driver", async () => {
-      const newSecret = makeSecret();
+      // Preflight: check that passenger wallet has enough balance
+      const currentBalance = await connection.getBalance(passengerWallet.publicKey);
       const lamports = solToLamports(fare);
+      // Need fare + ~0.01 SOL for rent & tx fees
+      const requiredLamports = lamports + 0.01 * LAMPORTS_PER_SOL;
+      if (currentBalance < requiredLamports) {
+        // Try auto-airdrop before failing
+        pushLog("Saldo kurang, mencoba airdrop otomatis...");
+        await fundDemoWallet(connection, passengerWallet.publicKey, 3);
+        await refreshBalances();
+        const newBalance = await connection.getBalance(passengerWallet.publicKey);
+        if (newBalance < requiredLamports) {
+          throw new Error(
+            `Saldo tidak cukup. Butuh ~${(requiredLamports / LAMPORTS_PER_SOL).toFixed(3)} SOL, ` +
+            `tersedia ${(newBalance / LAMPORTS_PER_SOL).toFixed(3)} SOL. Tekan Airdrop dulu.`
+          );
+        }
+      }
+
+      // Check if a ride PDA already exists for this wallet (can only init once per wallet)
+      const ridePdaCheck = deriveRidePda(passengerWallet.publicKey);
+      const existingAccount = await connection.getAccountInfo(ridePdaCheck);
+      if (existingAccount) {
+        // A previous ride PDA exists — need to generate a new wallet
+        pushLog("PDA lama terdeteksi, membuat wallet baru...");
+        const newWallet = Keypair.generate();
+        // Fund the new wallet
+        await fundDemoWallet(connection, newWallet.publicKey, 3);
+        setPassengerWallet(newWallet);
+        await refreshBalances();
+        // Re-derive with new wallet and proceed
+        const newSecret = makeSecret();
+        const { signature, ridePda } = await requestRide({
+          connection,
+          passenger: newWallet,
+          secret: newSecret,
+          fareLamports: lamports,
+        });
+        const ride: DemoRide = {
+          rideId: ridePda.toBase58(),
+          passenger: newWallet.publicKey.toBase58(),
+          ridePda: ridePda.toBase58(),
+          pickup: pickupPlace.name,
+          destination: destinationPlace.name,
+          pickupLat: pickupPlace.lat,
+          pickupLng: pickupPlace.lng,
+          destinationLat: destinationPlace.lat,
+          destinationLng: destinationPlace.lng,
+          fareSol: lamports / LAMPORTS_PER_SOL,
+          status: "open",
+          createdAt: Date.now(),
+          tx: signature,
+        };
+        await publishRide(gun, ride);
+        setSecret(newSecret);
+        setActiveRide(ride);
+        pushLog(`Ride dipublish (wallet baru): ${signature.slice(0, 10)}...`);
+        return;
+      }
+
+      const newSecret = makeSecret();
       const { signature, ridePda } = await requestRide({
         connection,
         passenger: passengerWallet,
@@ -380,15 +513,65 @@ export default function App() {
     });
   }
 
+  function copySignature(signature: string) {
+    if (Platform.OS === "web" && typeof navigator !== "undefined" && navigator.clipboard) {
+      navigator.clipboard
+        .writeText(signature)
+        .then(() => pushLog(`Signature disalin: ${signature.slice(0, 10)}...`))
+        .catch(() => Alert.alert("Signature lengkap", signature));
+      return;
+    }
+    Alert.alert("Signature lengkap", signature);
+  }
+
+  async function verifySignatureFromRpc(signature: string, label: string) {
+    await runTask(`Verify ${label}`, async () => {
+      const result = await verifySignature(connection, signature);
+      pushLog(result.message);
+      Alert.alert(`Verify ${label}`, result.message);
+    });
+  }
+
   function resetDemo() {
-    setPassengerWallet(Keypair.generate());
-    setDriverWallet(Keypair.generate());
+    const newPassenger = Keypair.generate();
+    const newDriver = Keypair.generate();
+    setPassengerWallet(newPassenger);
+    setDriverWallet(newDriver);
     setActiveRide(null);
     setSecret("");
     setScannedSecret("");
+    setSelectedRideId("");
+    setRides([]);
     setPassengerBalance(0);
     setDriverBalance(0);
-    pushLog("Wallet demo diganti.");
+    setWalletReady(false);
+    pushLog("Wallet & rides direset.");
+    // Auto-airdrop new wallets
+    (async () => {
+      try {
+        await Promise.all([
+          fundDemoWallet(connection, newPassenger.publicKey, 3),
+          fundDemoWallet(connection, newDriver.publicKey, 1),
+        ]);
+        const [pBal, dBal] = await Promise.all([
+          connection.getBalance(newPassenger.publicKey),
+          connection.getBalance(newDriver.publicKey),
+        ]);
+        setPassengerBalance(pBal / LAMPORTS_PER_SOL);
+        setDriverBalance(dBal / LAMPORTS_PER_SOL);
+        setWalletReady(true);
+        pushLog("Wallet baru sudah di-airdrop.");
+      } catch {
+        setWalletReady(true);
+        pushLog("Auto-airdrop gagal. Airdrop manual.");
+      }
+    })();
+  }
+
+  function clearStaleRides() {
+    setRides([]);
+    setSelectedRideId("");
+    pushLog("Ride list dibersihkan.");
   }
 
   function handleScan(data: string) {
@@ -579,6 +762,18 @@ export default function App() {
                   <QRCode value={qrPayload} size={184} />
                 </View>
                 <Text selectable style={styles.secretText}>{secret}</Text>
+                <SignatureProof
+                  label="Escrow request tx"
+                  signature={activeRide.tx}
+                  onCopy={copySignature}
+                  onVerify={verifySignatureFromRpc}
+                />
+                <SignatureProof
+                  label="Escrow release tx"
+                  signature={activeRide.completedTx}
+                  onCopy={copySignature}
+                  onVerify={verifySignatureFromRpc}
+                />
               </View>
             ) : null}
           </View>
@@ -587,10 +782,16 @@ export default function App() {
             <View style={styles.panelHeading}>
               <View>
                 <Text style={styles.panelTitle}>Nearby passengers</Text>
-                <Text style={styles.mutedText}>Requests are synced from GunDB relay.</Text>
+                <Text style={styles.mutedText}>Requests are synced from GunDB relay. Only last 10 min shown.</Text>
               </View>
-              <View style={styles.fareBadge}>
-                <Text style={styles.fareBadgeText}>{openRides.length} live</Text>
+              <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+                <Pressable style={styles.flatAction} onPress={clearStaleRides}>
+                  <Ionicons name="trash" size={14} color="#6d28d9" />
+                  <Text style={[styles.flatActionText, { fontSize: 11 }]}>Clear</Text>
+                </Pressable>
+                <View style={styles.fareBadge}>
+                  <Text style={styles.fareBadgeText}>{openRides.length} live</Text>
+                </View>
               </View>
             </View>
 
@@ -636,6 +837,18 @@ export default function App() {
                 <Text style={styles.mutedText}>
                   {driverDistance.toFixed(1)} km from your standby point. Ask passenger for QR secret after drop-off.
                 </Text>
+                <SignatureProof
+                  label="Escrow request tx"
+                  signature={selectedRide.tx}
+                  onCopy={copySignature}
+                  onVerify={verifySignatureFromRpc}
+                />
+                <SignatureProof
+                  label="Escrow release tx"
+                  signature={selectedRide.completedTx}
+                  onCopy={copySignature}
+                  onVerify={verifySignatureFromRpc}
+                />
                 <TextInput
                   value={scannedSecret}
                   onChangeText={setScannedSecret}
@@ -1084,6 +1297,41 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     gap: 12,
     padding: 14,
+  },
+  signatureBox: {
+    backgroundColor: "#fff",
+    borderColor: "#ede9fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 8,
+    padding: 10,
+  },
+  signatureActions: {
+    alignItems: "center",
+    flexDirection: "row",
+    flexShrink: 0,
+    gap: 8,
+  },
+  iconTextButton: {
+    alignItems: "center",
+    backgroundColor: "#f5f3ff",
+    borderRadius: 8,
+    flexDirection: "row",
+    gap: 4,
+    minHeight: 30,
+    paddingHorizontal: 8,
+  },
+  iconTextButtonText: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  signatureText: {
+    color: "#4b5563",
+    fontFamily: FONT.medium,
+    fontSize: 11,
+    lineHeight: 16,
   },
   ticketTitle: {
     color: "#4c1d95",

@@ -146,3 +146,24 @@ export async function fetchRideAccount(connection: Connection, ridePda: PublicKe
     isCompleted,
   };
 }
+
+export async function verifySignature(connection: Connection, signature: string) {
+  const status = await connection.getSignatureStatus(signature, { searchTransactionHistory: true });
+  const value = status.value;
+  if (!value) {
+    return {
+      found: false,
+      message: "Signature tidak ditemukan di ledger localnet saat ini.",
+    };
+  }
+
+  return {
+    found: true,
+    slot: value.slot,
+    confirmationStatus: value.confirmationStatus ?? "processed",
+    err: value.err,
+    message: value.err
+      ? `Tx ditemukan slot ${value.slot}, error: ${JSON.stringify(value.err)}`
+      : `Tx valid di slot ${value.slot}, status ${value.confirmationStatus ?? "processed"}.`,
+  };
+}
