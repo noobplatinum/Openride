@@ -6,6 +6,10 @@ export type DemoRide = {
   ridePda: string;
   pickup: string;
   destination: string;
+  pickupLat: number;
+  pickupLng: number;
+  destinationLat: number;
+  destinationLng: number;
   fareSol: number;
   status: "open" | "accepted" | "completed";
   createdAt: number;
@@ -25,11 +29,15 @@ export function makeGun(relayUrl: string) {
 }
 
 export function publishRide(gun: any, ride: DemoRide) {
+  const payload = Object.fromEntries(
+    Object.entries(ride).filter(([, value]) => value !== undefined),
+  );
+
   return new Promise<void>((resolve, reject) => {
     gun
       .get(RIDES_KEY)
       .get(ride.rideId)
-      .put(ride, (ack: { err?: string }) => {
+      .put(payload, (ack: { err?: string }) => {
         if (ack?.err) reject(new Error(ack.err));
         else resolve();
       });
@@ -51,6 +59,10 @@ export function demoRideFromGun(value: any): DemoRide | null {
     ridePda: String(value.ridePda),
     pickup: String(value.pickup ?? "Pickup"),
     destination: String(value.destination ?? "Destination"),
+    pickupLat: Number(value.pickupLat ?? -6.3628),
+    pickupLng: Number(value.pickupLng ?? 106.8249),
+    destinationLat: Number(value.destinationLat ?? -6.1754),
+    destinationLng: Number(value.destinationLng ?? 106.8272),
     fareSol: Number(value.fareSol ?? 0),
     status: value.status === "completed" || value.status === "accepted" ? value.status : "open",
     createdAt: Number(value.createdAt ?? Date.now()),

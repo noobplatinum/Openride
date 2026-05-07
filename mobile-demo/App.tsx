@@ -3,14 +3,17 @@ import { Buffer } from "buffer";
 
 global.Buffer = global.Buffer || Buffer;
 
-import { StatusBar } from "expo-status-bar";
-import * as Crypto from "expo-crypto";
+import { Ionicons } from "@expo/vector-icons";
+import { PublicKey, Connection, Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import * as Crypto from "expo-crypto";
+import { useFonts } from "expo-font";
+import * as Location from "expo-location";
+import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  Linking,
   Platform,
   Pressable,
   SafeAreaView,
@@ -21,13 +24,6 @@ import {
   View,
 } from "react-native";
 import QRCode from "react-native-qrcode-svg";
-import {
-  Connection,
-  Keypair,
-  LAMPORTS_PER_SOL,
-  PublicKey,
-} from "@solana/web3.js";
-import { Ionicons } from "@expo/vector-icons";
 
 import {
   DemoRide,
@@ -36,10 +32,10 @@ import {
   publishRide,
   subscribeToRides,
 } from "./src/p2p";
+import { DemoMap, MapPoint } from "./src/DemoMap";
 import {
   PROGRAM_ID,
   completeRide,
-  deriveRidePda,
   fetchRideAccount,
   fundDemoWallet,
   requestRide,
@@ -48,8 +44,67 @@ import {
 
 type Role = "passenger" | "driver";
 
+type Place = {
+  id: string;
+  name: string;
+  detail: string;
+  lat: number;
+  lng: number;
+};
+
 const DEFAULT_RPC_URL = "http://127.0.0.1:8899";
 const DEFAULT_RELAY_URL = "http://127.0.0.1:8765/gun";
+const FONT = {
+  regular: "HKGrotesk-Regular",
+  medium: "HKGrotesk-Medium",
+  semiBold: "HKGrotesk-SemiBold",
+  bold: "HKGrotesk-Bold",
+};
+const DRIVER_POINT: Place = {
+  id: "driver",
+  name: "Driver standby",
+  detail: "Dekat titik ramai",
+  lat: -6.3655,
+  lng: 106.829,
+};
+
+const PLACES: Place[] = [
+  {
+    id: "ui",
+    name: "Kampus UI",
+    detail: "Gerbang utama",
+    lat: -6.3628,
+    lng: 106.8249,
+  },
+  {
+    id: "stasiun-ui",
+    name: "Stasiun UI",
+    detail: "Area drop-off",
+    lat: -6.3604,
+    lng: 106.8316,
+  },
+  {
+    id: "margonda",
+    name: "Margonda",
+    detail: "Mall dan kuliner",
+    lat: -6.3768,
+    lng: 106.8307,
+  },
+  {
+    id: "fx",
+    name: "FX Sudirman",
+    detail: "Jakarta Selatan",
+    lat: -6.2241,
+    lng: 106.803,
+  },
+  {
+    id: "monas",
+    name: "Monas",
+    detail: "Jakarta Pusat",
+    lat: -6.1754,
+    lng: 106.8272,
+  },
+];
 
 function makeSecret() {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -67,7 +122,72 @@ function solToLamports(sol: string) {
   return Math.round(normalized * LAMPORTS_PER_SOL);
 }
 
+function distanceKm(a: Pick<Place, "lat" | "lng">, b: Pick<Place, "lat" | "lng">) {
+  const r = 6371;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+  const lat1 = (a.lat * Math.PI) / 180;
+  const lat2 = (b.lat * Math.PI) / 180;
+  const h =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * r * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+function recommendedFareSol(pickup: Place, destination: Place) {
+  const km = distanceKm(pickup, destination);
+  return Math.max(0.05, Math.round((0.08 + km * 0.035) * 100) / 100).toFixed(2);
+}
+
+function PlacePicker({
+  label,
+  selected,
+  onSelect,
+  onUseCurrent,
+}: {
+  label: string;
+  selected: Place;
+  onSelect: (place: Place) => void;
+  onUseCurrent?: () => void;
+}) {
+  return (
+    <View style={styles.pickerBlock}>
+      <View style={styles.rowBetween}>
+        <Text style={styles.sectionLabel}>{label}</Text>
+        {onUseCurrent ? (
+          <Pressable style={styles.textButton} onPress={onUseCurrent}>
+            <Ionicons name="locate" size={14} color="#6d28d9" />
+            <Text style={styles.textButtonText}>Use current</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      <View style={styles.placeList}>
+        {PLACES.map((place) => (
+          <Pressable
+            key={place.id}
+            style={[styles.placeChip, selected.id === place.id && styles.placeChipActive]}
+            onPress={() => onSelect(place)}
+          >
+            <Text style={[styles.placeName, selected.id === place.id && styles.placeNameActive]}>
+              {place.name}
+            </Text>
+            <Text style={[styles.placeDetail, selected.id === place.id && styles.placeDetailActive]}>
+              {place.detail}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 export default function App() {
+  const [fontsLoaded] = useFonts({
+    [FONT.regular]: require("./assets/fonts/HKGrotesk-Regular.ttf"),
+    [FONT.medium]: require("./assets/fonts/HKGrotesk-Medium.ttf"),
+    [FONT.semiBold]: require("./assets/fonts/HKGrotesk-SemiBold.ttf"),
+    [FONT.bold]: require("./assets/fonts/HKGrotesk-Bold.ttf"),
+  });
   const [role, setRole] = useState<Role>("passenger");
   const [rpcUrl, setRpcUrl] = useState(DEFAULT_RPC_URL);
   const [relayUrl, setRelayUrl] = useState(DEFAULT_RELAY_URL);
@@ -75,9 +195,9 @@ export default function App() {
   const [driverWallet, setDriverWallet] = useState(() => Keypair.generate());
   const [passengerBalance, setPassengerBalance] = useState(0);
   const [driverBalance, setDriverBalance] = useState(0);
-  const [pickup, setPickup] = useState("Kampus");
-  const [destination, setDestination] = useState("Stasiun");
-  const [fare, setFare] = useState("0.25");
+  const [pickupPlace, setPickupPlace] = useState<Place>(PLACES[0]);
+  const [destinationPlace, setDestinationPlace] = useState<Place>(PLACES[2]);
+  const [fare, setFare] = useState(recommendedFareSol(PLACES[0], PLACES[2]));
   const [secret, setSecret] = useState("");
   const [activeRide, setActiveRide] = useState<DemoRide | null>(null);
   const [rides, setRides] = useState<DemoRide[]>([]);
@@ -86,23 +206,27 @@ export default function App() {
   const [busy, setBusy] = useState("");
   const [log, setLog] = useState<string[]>([]);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [networkOpen, setNetworkOpen] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
-  const connection = useMemo(
-    () => new Connection(rpcUrl.trim(), "confirmed"),
-    [rpcUrl],
-  );
-
+  const connection = useMemo(() => new Connection(rpcUrl.trim(), "confirmed"), [rpcUrl]);
   const gun = useMemo(() => makeGun(relayUrl.trim()), [relayUrl]);
-
   const selectedRide = useMemo(
     () => rides.find((ride) => ride.rideId === selectedRideId) ?? null,
     [rides, selectedRideId],
   );
 
+  const wallet = role === "passenger" ? passengerWallet : driverWallet;
+  const balance = role === "passenger" ? passengerBalance : driverBalance;
+  const openRides = rides.filter((ride) => ride.status !== "completed");
+  const routeKm = distanceKm(pickupPlace, destinationPlace);
+  const driverDistance = selectedRide
+    ? distanceKm(DRIVER_POINT, { lat: selectedRide.pickupLat, lng: selectedRide.pickupLng })
+    : 0;
+
   const pushLog = useCallback((message: string) => {
     const stamp = new Date().toLocaleTimeString();
-    setLog((items) => [`${stamp} - ${message}`, ...items].slice(0, 8));
+    setLog((items) => [`${stamp} - ${message}`, ...items].slice(0, 7));
   }, []);
 
   const refreshBalances = useCallback(async () => {
@@ -113,10 +237,10 @@ export default function App() {
       ]);
       setPassengerBalance(passengerLamports / LAMPORTS_PER_SOL);
       setDriverBalance(driverLamports / LAMPORTS_PER_SOL);
-    } catch (error) {
-      pushLog(`Gagal baca saldo: ${(error as Error).message}`);
+    } catch {
+      // RPC can be offline before localnet starts; keep the UI usable.
     }
-  }, [connection, driverWallet.publicKey, passengerWallet.publicKey, pushLog]);
+  }, [connection, driverWallet.publicKey, passengerWallet.publicKey]);
 
   useEffect(() => {
     refreshBalances();
@@ -130,9 +254,17 @@ export default function App() {
         const rest = current.filter((item) => item.rideId !== ride.rideId);
         return [ride, ...rest].sort((a, b) => b.createdAt - a.createdAt);
       });
+      setActiveRide((current) => {
+        if (!current || current.rideId !== ride.rideId) return current;
+        return ride;
+      });
     });
     return unsubscribe;
   }, [gun]);
+
+  useEffect(() => {
+    setFare(recommendedFareSol(pickupPlace, destinationPlace));
+  }, [pickupPlace, destinationPlace]);
 
   async function runTask(label: string, task: () => Promise<void>) {
     try {
@@ -148,22 +280,31 @@ export default function App() {
     }
   }
 
-  async function fundPassenger() {
-    await runTask("Airdrop passenger", async () => {
-      const sig = await fundDemoWallet(connection, passengerWallet.publicKey, 3);
-      pushLog(`Passenger funded: ${sig.slice(0, 12)}...`);
+  async function fundCurrentWallet() {
+    await runTask("Airdrop wallet", async () => {
+      const sig = await fundDemoWallet(connection, wallet.publicKey, role === "passenger" ? 3 : 1);
+      pushLog(`${role} funded: ${sig.slice(0, 10)}...`);
     });
   }
 
-  async function fundDriver() {
-    await runTask("Airdrop driver", async () => {
-      const sig = await fundDemoWallet(connection, driverWallet.publicKey, 1);
-      pushLog(`Driver funded: ${sig.slice(0, 12)}...`);
+  async function useCurrentLocation() {
+    await runTask("Set current location", async () => {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== "granted") throw new Error("Izin lokasi tidak diberikan.");
+      const location = await Location.getCurrentPositionAsync({});
+      setPickupPlace({
+        id: "current",
+        name: "Lokasi saya",
+        detail: `${location.coords.latitude.toFixed(5)}, ${location.coords.longitude.toFixed(5)}`,
+        lat: location.coords.latitude,
+        lng: location.coords.longitude,
+      });
+      pushLog("Pickup diset ke lokasi device.");
     });
   }
 
   async function createRide() {
-    await runTask("Create escrow", async () => {
+    await runTask("Find driver", async () => {
       const newSecret = makeSecret();
       const lamports = solToLamports(fare);
       const { signature, ridePda } = await requestRide({
@@ -176,8 +317,12 @@ export default function App() {
         rideId: ridePda.toBase58(),
         passenger: passengerWallet.publicKey.toBase58(),
         ridePda: ridePda.toBase58(),
-        pickup: pickup.trim() || "Pickup",
-        destination: destination.trim() || "Destination",
+        pickup: pickupPlace.name,
+        destination: destinationPlace.name,
+        pickupLat: pickupPlace.lat,
+        pickupLng: pickupPlace.lng,
+        destinationLat: destinationPlace.lat,
+        destinationLng: destinationPlace.lng,
         fareSol: lamports / LAMPORTS_PER_SOL,
         status: "open",
         createdAt: Date.now(),
@@ -186,12 +331,12 @@ export default function App() {
       await publishRide(gun, ride);
       setSecret(newSecret);
       setActiveRide(ride);
-      pushLog(`Escrow dibuat dan ride dipublish: ${signature.slice(0, 12)}...`);
+      pushLog(`Ride dipublish ke P2P: ${signature.slice(0, 10)}...`);
     });
   }
 
   async function acceptRide(ride: DemoRide) {
-    await runTask("Accept ride", async () => {
+    await runTask("Accept passenger", async () => {
       const updated = {
         ...ride,
         status: "accepted" as const,
@@ -199,21 +344,20 @@ export default function App() {
       };
       await publishRide(gun, updated);
       setSelectedRideId(ride.rideId);
-      pushLog(`Driver accepted ${shortAddress(ride.ridePda)}`);
+      pushLog(`Accepted ${ride.pickup} -> ${ride.destination}`);
     });
   }
 
   async function completeSelectedRide() {
     if (!selectedRide) {
-      Alert.alert("Pilih ride", "Pilih request passenger dulu.");
+      Alert.alert("Pilih penumpang", "Pilih ride request dulu.");
       return;
     }
-    await runTask("Complete escrow", async () => {
-      const passenger = new PublicKey(selectedRide.passenger);
+    await runTask("Complete ride", async () => {
       const { signature } = await completeRide({
         connection,
         driver: driverWallet,
-        passenger,
+        passenger: new PublicKey(selectedRide.passenger),
         secret: scannedSecret.trim(),
       });
       await publishRide(gun, {
@@ -222,7 +366,7 @@ export default function App() {
         driver: driverWallet.publicKey.toBase58(),
         completedTx: signature,
       });
-      pushLog(`Escrow cair ke driver: ${signature.slice(0, 12)}...`);
+      pushLog(`Escrow cair: ${signature.slice(0, 10)}...`);
       setScannedSecret("");
     });
   }
@@ -230,15 +374,13 @@ export default function App() {
   async function inspectRide() {
     const ride = activeRide ?? selectedRide;
     if (!ride) return;
-    await runTask("Inspect ride", async () => {
+    await runTask("Inspect escrow", async () => {
       const account = await fetchRideAccount(connection, new PublicKey(ride.ridePda));
-      pushLog(
-        `Ride ${shortAddress(ride.ridePda)} fare=${account.fareSol} completed=${account.isCompleted}`,
-      );
+      pushLog(`${shortAddress(ride.ridePda)} fare=${account.fareSol} completed=${account.isCompleted}`);
     });
   }
 
-  function resetWallets() {
+  function resetDemo() {
     setPassengerWallet(Keypair.generate());
     setDriverWallet(Keypair.generate());
     setActiveRide(null);
@@ -246,7 +388,7 @@ export default function App() {
     setScannedSecret("");
     setPassengerBalance(0);
     setDriverBalance(0);
-    pushLog("Demo wallets diganti.");
+    pushLog("Wallet demo diganti.");
   }
 
   function handleScan(data: string) {
@@ -260,11 +402,44 @@ export default function App() {
         return;
       }
     } catch {
-      // Plain text secrets are also accepted.
+      // Accept plain text QR values.
     }
     setScannedSecret(data);
     pushLog("QR text berhasil discan.");
   }
+
+  const activeMapPoints: MapPoint[] =
+    role === "passenger"
+      ? [
+          { label: pickupPlace.name, lat: pickupPlace.lat, lng: pickupPlace.lng, tone: "pickup" },
+          {
+            label: destinationPlace.name,
+            lat: destinationPlace.lat,
+            lng: destinationPlace.lng,
+            tone: "destination",
+          },
+          { label: DRIVER_POINT.name, lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
+        ]
+      : selectedRide
+        ? [
+            { label: selectedRide.pickup, lat: selectedRide.pickupLat, lng: selectedRide.pickupLng, tone: "pickup" },
+            {
+              label: selectedRide.destination,
+              lat: selectedRide.destinationLat,
+              lng: selectedRide.destinationLng,
+              tone: "destination",
+            },
+            { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
+          ]
+        : [
+            { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
+            ...openRides.slice(0, 3).map((ride) => ({
+              label: ride.pickup,
+              lat: ride.pickupLat,
+              lng: ride.pickupLng,
+              tone: "pickup" as const,
+            })),
+          ];
 
   const qrPayload = activeRide
     ? JSON.stringify({
@@ -275,155 +450,223 @@ export default function App() {
       })
     : "";
 
-  const wallet = role === "passenger" ? passengerWallet : driverWallet;
-  const balance = role === "passenger" ? passengerBalance : driverBalance;
+  if (!fontsLoaded) {
+    return (
+      <SafeAreaView style={[styles.safeArea, styles.loadingScreen]}>
+        <ActivityIndicator color="#fff" />
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.safeArea}>
-      <StatusBar style="dark" />
-      <ScrollView contentContainerStyle={styles.page}>
-        <View style={styles.header}>
-          <View>
-            <Text style={styles.title}>OpenRide P2P Demo</Text>
-            <Text style={styles.subtitle}>Local escrow, QR release, GunDB relay</Text>
-          </View>
-          <Pressable style={styles.iconButton} onPress={resetWallets}>
-            <Ionicons name="refresh" size={20} color="#12211a" />
-          </Pressable>
+      <StatusBar style="light" />
+      <View style={styles.brandHeader}>
+        <View>
+          <Text style={styles.brandName}>OpenRide</Text>
+          <Text style={styles.brandTagline}>P2P ride-hailing escrow demo</Text>
         </View>
+        <Pressable accessibilityLabel="Reset demo wallets" style={styles.headerIcon} onPress={resetDemo}>
+          <Ionicons name="refresh" size={20} color="#fff" />
+        </Pressable>
+      </View>
 
-        <View style={styles.segment}>
+      <ScrollView contentContainerStyle={styles.page} showsVerticalScrollIndicator={false}>
+        <View style={styles.roleSwitch}>
           <Pressable
-            style={[styles.segmentItem, role === "passenger" && styles.segmentActive]}
+            style={[styles.roleButton, role === "passenger" && styles.roleActive]}
             onPress={() => setRole("passenger")}
           >
-            <Ionicons name="person" size={16} color={role === "passenger" ? "#fff" : "#32433a"} />
-            <Text style={[styles.segmentText, role === "passenger" && styles.segmentTextActive]}>
-              Passenger
-            </Text>
+            <Ionicons name="person" size={17} color={role === "passenger" ? "#6d28d9" : "#fff"} />
+            <Text style={[styles.roleText, role === "passenger" && styles.roleTextActive]}>Passenger</Text>
           </Pressable>
           <Pressable
-            style={[styles.segmentItem, role === "driver" && styles.segmentActive]}
+            style={[styles.roleButton, role === "driver" && styles.roleActive]}
             onPress={() => setRole("driver")}
           >
-            <Ionicons name="car-sport" size={16} color={role === "driver" ? "#fff" : "#32433a"} />
-            <Text style={[styles.segmentText, role === "driver" && styles.segmentTextActive]}>
-              Driver
-            </Text>
+            <Ionicons name="car-sport" size={17} color={role === "driver" ? "#6d28d9" : "#fff"} />
+            <Text style={[styles.roleText, role === "driver" && styles.roleTextActive]}>Driver</Text>
           </Pressable>
         </View>
 
-        <View style={styles.panel}>
-          <Text style={styles.panelTitle}>Local Network</Text>
-          <TextInput value={rpcUrl} onChangeText={setRpcUrl} style={styles.input} placeholder="RPC URL" />
-          <TextInput
-            value={relayUrl}
-            onChangeText={setRelayUrl}
-            style={styles.input}
-            placeholder="Gun relay URL"
-          />
-          <Text style={styles.meta}>Program {shortAddress(PROGRAM_ID.toBase58())}</Text>
-        </View>
-
-        <View style={styles.panel}>
-          <View style={styles.rowBetween}>
-            <View>
-              <Text style={styles.panelTitle}>{role === "passenger" ? "Passenger" : "Driver"} Wallet</Text>
-              <Text style={styles.meta}>{shortAddress(wallet.publicKey.toBase58())}</Text>
-            </View>
-            <Text style={styles.balance}>{balance.toFixed(3)} SOL</Text>
+        <View style={styles.mapSection}>
+          <DemoMap points={activeMapPoints} selectedRide={role === "driver" ? selectedRide : activeRide} />
+          <View style={styles.walletPill}>
+            <Text style={styles.walletLabel}>{role === "passenger" ? "Passenger" : "Driver"} wallet</Text>
+            <Text style={styles.walletBalance}>{balance.toFixed(3)} SOL</Text>
           </View>
-          <Pressable style={styles.secondaryButton} onPress={role === "passenger" ? fundPassenger : fundDriver}>
-            <Ionicons name="water" size={18} color="#123b2a" />
-            <Text style={styles.secondaryButtonText}>Airdrop demo SOL</Text>
+        </View>
+
+        <View style={styles.quickActions}>
+          <Pressable style={styles.flatAction} onPress={fundCurrentWallet}>
+            <Ionicons name="water" size={18} color="#6d28d9" />
+            <Text style={styles.flatActionText}>Airdrop</Text>
+          </Pressable>
+          <Pressable style={styles.flatAction} onPress={() => setNetworkOpen((value) => !value)}>
+            <Ionicons name="server" size={18} color="#6d28d9" />
+            <Text style={styles.flatActionText}>Network</Text>
+          </Pressable>
+          <Pressable style={styles.flatAction} onPress={inspectRide}>
+            <Ionicons name="search" size={18} color="#6d28d9" />
+            <Text style={styles.flatActionText}>Inspect</Text>
           </Pressable>
         </View>
+
+        {networkOpen ? (
+          <View style={styles.configPanel}>
+            <Text style={styles.sectionLabel}>Local demo endpoints</Text>
+            <TextInput value={rpcUrl} onChangeText={setRpcUrl} style={styles.input} placeholder="RPC URL" />
+            <TextInput value={relayUrl} onChangeText={setRelayUrl} style={styles.input} placeholder="Gun relay URL" />
+            <Text style={styles.mutedText}>Program {shortAddress(PROGRAM_ID.toBase58())}</Text>
+          </View>
+        ) : null}
 
         {role === "passenger" ? (
-          <View style={styles.panel}>
-            <Text style={styles.panelTitle}>Create Ride Escrow</Text>
-            <View style={styles.twoCols}>
-              <TextInput value={pickup} onChangeText={setPickup} style={styles.input} placeholder="Pickup" />
-              <TextInput
-                value={destination}
-                onChangeText={setDestination}
-                style={styles.input}
-                placeholder="Destination"
-              />
+          <View style={styles.mainPanel}>
+            <View style={styles.panelHeading}>
+              <View>
+                <Text style={styles.panelTitle}>Book a ride</Text>
+                <Text style={styles.mutedText}>Set pickup and destination before finding drivers.</Text>
+              </View>
+              <View style={styles.fareBadge}>
+                <Text style={styles.fareBadgeText}>{fare} SOL</Text>
+              </View>
             </View>
-            <TextInput
-              value={fare}
-              onChangeText={setFare}
-              keyboardType="decimal-pad"
-              style={styles.input}
-              placeholder="Fare in SOL"
+
+            <PlacePicker
+              label="Your current place"
+              selected={pickupPlace}
+              onSelect={setPickupPlace}
+              onUseCurrent={useCurrentLocation}
             />
+            <PlacePicker label="Destination" selected={destinationPlace} onSelect={setDestinationPlace} />
+
+            <View style={styles.routeSummary}>
+              <View style={styles.routeMetric}>
+                <Text style={styles.metricValue}>{routeKm.toFixed(1)} km</Text>
+                <Text style={styles.metricLabel}>estimated route</Text>
+              </View>
+              <View style={styles.routeMetric}>
+                <TextInput
+                  value={fare}
+                  onChangeText={setFare}
+                  keyboardType="decimal-pad"
+                  style={styles.fareInput}
+                />
+                <Text style={styles.metricLabel}>escrow fare</Text>
+              </View>
+            </View>
+
             <Pressable style={styles.primaryButton} onPress={createRide} disabled={!!busy}>
-              <Ionicons name="lock-closed" size={18} color="#fff" />
-              <Text style={styles.primaryButtonText}>Lock fare + publish request</Text>
+              {busy === "Find driver" ? <ActivityIndicator color="#fff" /> : <Ionicons name="navigate" size={20} color="#fff" />}
+              <Text style={styles.primaryButtonText}>
+                {activeRide?.status === "accepted" ? "Driver accepted" : "Find nearby driver"}
+              </Text>
             </Pressable>
 
             {activeRide && secret ? (
-              <View style={styles.qrBox}>
-                <Text style={styles.panelTitle}>QR Secret for Driver</Text>
-                <QRCode value={qrPayload} size={190} />
+              <View style={styles.tripTicket}>
+                <View style={styles.rowBetween}>
+                  <View>
+                    <Text style={styles.ticketTitle}>
+                      {activeRide.status === "open" ? "Searching driver" : activeRide.status === "accepted" ? "Driver on the way" : "Ride completed"}
+                    </Text>
+                    <Text style={styles.mutedText}>Show this QR to release escrow at drop-off.</Text>
+                  </View>
+                  <View style={styles.statusDot} />
+                </View>
+                <View style={styles.qrWrap}>
+                  <QRCode value={qrPayload} size={184} />
+                </View>
                 <Text selectable style={styles.secretText}>{secret}</Text>
-                <Text style={styles.meta}>Ride PDA {shortAddress(activeRide.ridePda)}</Text>
               </View>
             ) : null}
           </View>
         ) : (
-          <View style={styles.panel}>
-            <Text style={styles.panelTitle}>Driver Ride Inbox</Text>
-            {rides.length === 0 ? <Text style={styles.empty}>Belum ada request P2P.</Text> : null}
-            {rides.map((ride) => (
+          <View style={styles.mainPanel}>
+            <View style={styles.panelHeading}>
+              <View>
+                <Text style={styles.panelTitle}>Nearby passengers</Text>
+                <Text style={styles.mutedText}>Requests are synced from GunDB relay.</Text>
+              </View>
+              <View style={styles.fareBadge}>
+                <Text style={styles.fareBadgeText}>{openRides.length} live</Text>
+              </View>
+            </View>
+
+            {openRides.length === 0 ? (
+              <View style={styles.emptyState}>
+                <Ionicons name="radio" size={24} color="#8b5cf6" />
+                <Text style={styles.emptyTitle}>No passenger requests yet</Text>
+                <Text style={styles.mutedText}>Open another tab as Passenger and create a ride.</Text>
+              </View>
+            ) : null}
+
+            {openRides.map((ride) => (
               <Pressable
                 key={ride.rideId}
-                style={[styles.rideItem, selectedRideId === ride.rideId && styles.rideSelected]}
+                style={[styles.rideRow, selectedRideId === ride.rideId && styles.rideRowSelected]}
                 onPress={() => setSelectedRideId(ride.rideId)}
               >
-                <View style={styles.rowBetween}>
-                  <Text style={styles.rideRoute}>{ride.pickup} {"->"} {ride.destination}</Text>
-                  <Text style={styles.badge}>{ride.status}</Text>
+                <View style={styles.rideIcon}>
+                  <Ionicons name={ride.status === "accepted" ? "checkmark" : "person"} size={18} color="#fff" />
                 </View>
-                <Text style={styles.meta}>
-                  {ride.fareSol} SOL | passenger {shortAddress(ride.passenger)}
-                </Text>
-                <Pressable style={styles.secondaryButton} onPress={() => acceptRide(ride)}>
-                  <Ionicons name="checkmark" size={18} color="#123b2a" />
-                  <Text style={styles.secondaryButtonText}>Accept</Text>
+                <View style={styles.rideInfo}>
+                  <Text style={styles.rideTitle}>{ride.pickup}</Text>
+                  <Text style={styles.mutedText}>to {ride.destination}</Text>
+                  <Text style={styles.coordText}>
+                    pickup {ride.pickupLat.toFixed(4)}, {ride.pickupLng.toFixed(4)}
+                  </Text>
+                </View>
+                <View style={styles.rideAside}>
+                  <Text style={styles.rideFare}>{ride.fareSol} SOL</Text>
+                  <Text style={styles.mutedText}>
+                    {distanceKm(DRIVER_POINT, { lat: ride.pickupLat, lng: ride.pickupLng }).toFixed(1)} km
+                  </Text>
+                </View>
+                <Pressable style={styles.acceptButton} onPress={() => acceptRide(ride)}>
+                  <Text style={styles.acceptButtonText}>{ride.status === "accepted" ? "Accepted" : "Accept"}</Text>
                 </Pressable>
               </Pressable>
             ))}
 
-            <TextInput
-              value={scannedSecret}
-              onChangeText={setScannedSecret}
-              style={styles.input}
-              placeholder="Secret dari QR passenger"
-            />
-            <View style={styles.twoCols}>
-              <Pressable
-                style={styles.secondaryButton}
-                onPress={async () => {
-                  if (Platform.OS !== "web" && !permission?.granted) {
-                    const result = await requestPermission();
-                    if (!result.granted) {
-                      Alert.alert("Camera permission", "Izin kamera dibutuhkan untuk scan QR.");
-                      return;
-                    }
-                  }
-                  setScannerOpen(true);
-                }}
-              >
-                <Ionicons name="qr-code" size={18} color="#123b2a" />
-                <Text style={styles.secondaryButtonText}>Scan QR</Text>
-              </Pressable>
-              <Pressable style={styles.primaryButton} onPress={completeSelectedRide} disabled={!!busy}>
-                <Ionicons name="cash" size={18} color="#fff" />
-                <Text style={styles.primaryButtonText}>Complete escrow</Text>
-              </Pressable>
-            </View>
+            {selectedRide ? (
+              <View style={styles.driverSheet}>
+                <Text style={styles.panelTitle}>Pickup passenger</Text>
+                <Text style={styles.mutedText}>
+                  {driverDistance.toFixed(1)} km from your standby point. Ask passenger for QR secret after drop-off.
+                </Text>
+                <TextInput
+                  value={scannedSecret}
+                  onChangeText={setScannedSecret}
+                  style={styles.input}
+                  placeholder="Paste or scan passenger QR secret"
+                  placeholderTextColor="#a78bfa"
+                />
+                <View style={styles.buttonRow}>
+                  <Pressable
+                    style={styles.secondaryButton}
+                    onPress={async () => {
+                      if (Platform.OS !== "web" && !permission?.granted) {
+                        const result = await requestPermission();
+                        if (!result.granted) {
+                          Alert.alert("Camera permission", "Izin kamera dibutuhkan untuk scan QR.");
+                          return;
+                        }
+                      }
+                      setScannerOpen(true);
+                    }}
+                  >
+                    <Ionicons name="qr-code" size={18} color="#6d28d9" />
+                    <Text style={styles.secondaryButtonText}>Scan QR</Text>
+                  </Pressable>
+                  <Pressable style={styles.primaryButton} onPress={completeSelectedRide} disabled={!!busy}>
+                    <Ionicons name="cash" size={19} color="#fff" />
+                    <Text style={styles.primaryButtonText}>Complete</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
           </View>
         )}
 
@@ -431,13 +674,8 @@ export default function App() {
           <View style={styles.scanner}>
             {Platform.OS === "web" ? (
               <View style={styles.webScannerFallback}>
-                <Text style={styles.panelTitle}>Web fallback</Text>
-                <Text style={styles.meta}>
-                  Di web, paste secret dari QR/text passenger ke input. Untuk scan kamera, buka di Expo Go.
-                </Text>
-                <Pressable style={styles.secondaryButton} onPress={() => Linking.openURL("https://expo.dev/client")}>
-                  <Text style={styles.secondaryButtonText}>Expo Go</Text>
-                </Pressable>
+                <Text style={styles.panelTitle}>QR scanner is native</Text>
+                <Text style={styles.mutedText}>For web demo, paste the passenger secret into the input.</Text>
               </View>
             ) : (
               <CameraView
@@ -452,19 +690,13 @@ export default function App() {
           </View>
         ) : null}
 
-        <View style={styles.panel}>
-          <View style={styles.rowBetween}>
-            <Text style={styles.panelTitle}>On-chain Inspector</Text>
-            {busy ? <ActivityIndicator /> : null}
+        {log.length ? (
+          <View style={styles.logPanel}>
+            {log.map((item) => (
+              <Text key={item} style={styles.logLine}>{item}</Text>
+            ))}
           </View>
-          <Pressable style={styles.secondaryButton} onPress={inspectRide}>
-            <Ionicons name="search" size={18} color="#123b2a" />
-            <Text style={styles.secondaryButtonText}>Inspect active/selected ride</Text>
-          </Pressable>
-          {log.map((item) => (
-            <Text key={item} style={styles.logLine}>{item}</Text>
-          ))}
-        </View>
+        ) : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -473,90 +705,267 @@ export default function App() {
 const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
-    backgroundColor: "#f6f3ec",
+    backgroundColor: "#6d28d9",
+  },
+  loadingScreen: {
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  brandHeader: {
+    alignItems: "center",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    paddingHorizontal: 18,
+    paddingTop: 18,
+    paddingBottom: 12,
+  },
+  brandName: {
+    color: "#fff",
+    fontFamily: FONT.bold,
+    fontSize: 30,
+    fontWeight: "900",
+  },
+  brandTagline: {
+    color: "#ede9fe",
+    fontFamily: FONT.regular,
+    fontSize: 13,
+    marginTop: 2,
+  },
+  headerIcon: {
+    alignItems: "center",
+    backgroundColor: "rgba(255,255,255,0.18)",
+    borderRadius: 8,
+    height: 42,
+    justifyContent: "center",
+    width: 42,
   },
   page: {
+    backgroundColor: "#fff",
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     gap: 14,
+    minHeight: "100%",
     padding: 16,
-    paddingBottom: 40,
+    paddingBottom: 42,
     width: "100%",
     maxWidth: 720,
     alignSelf: "center",
   },
-  header: {
-    alignItems: "center",
-    flexDirection: "row",
-    justifyContent: "space-between",
-  },
-  title: {
-    color: "#12211a",
-    fontSize: 28,
-    fontWeight: "800",
-  },
-  subtitle: {
-    color: "#65766d",
-    fontSize: 13,
-    marginTop: 3,
-  },
-  iconButton: {
-    alignItems: "center",
-    backgroundColor: "#e3eee8",
-    borderRadius: 8,
-    height: 40,
-    justifyContent: "center",
-    width: 40,
-  },
-  segment: {
-    backgroundColor: "#e7e1d3",
+  roleSwitch: {
+    backgroundColor: "#7c3aed",
     borderRadius: 8,
     flexDirection: "row",
     padding: 4,
   },
-  segmentItem: {
+  roleButton: {
     alignItems: "center",
-    borderRadius: 6,
+    borderRadius: 7,
     flex: 1,
     flexDirection: "row",
     gap: 8,
     justifyContent: "center",
-    paddingVertical: 10,
+    minHeight: 42,
   },
-  segmentActive: {
-    backgroundColor: "#1d6b4b",
+  roleActive: {
+    backgroundColor: "#fff",
   },
-  segmentText: {
-    color: "#32433a",
-    fontWeight: "700",
-  },
-  segmentTextActive: {
+  roleText: {
     color: "#fff",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
   },
-  panel: {
-    backgroundColor: "#fffdfa",
-    borderColor: "#ded8ca",
+  roleTextActive: {
+    color: "#6d28d9",
+  },
+  mapSection: {
     borderRadius: 8,
-    borderWidth: 1,
-    gap: 10,
-    padding: 14,
+    minHeight: 280,
+    overflow: "hidden",
   },
-  panelTitle: {
-    color: "#17231c",
-    fontSize: 16,
+  nativeMap: {
+    height: 280,
+    width: "100%",
+  },
+  mapShell: {
+    backgroundColor: "#f5f3ff",
+    height: 280,
+    overflow: "hidden",
+    position: "relative",
+    width: "100%",
+  },
+  mapGrid: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "#f5f3ff",
+    borderColor: "#ddd6fe",
+    borderWidth: 1,
+  },
+  mapRoadPrimary: {
+    backgroundColor: "#ddd6fe",
+    height: 22,
+    left: "-10%",
+    position: "absolute",
+    top: "48%",
+    transform: [{ rotate: "-16deg" }],
+    width: "130%",
+  },
+  mapRoadSecondary: {
+    backgroundColor: "#ede9fe",
+    height: 18,
+    left: "25%",
+    position: "absolute",
+    top: "-5%",
+    transform: [{ rotate: "22deg" }],
+    width: "28%",
+  },
+  routeRibbon: {
+    backgroundColor: "#7c3aed",
+    borderRadius: 999,
+    height: 7,
+    position: "absolute",
+  },
+  mapPinWrap: {
+    alignItems: "center",
+    gap: 3,
+    position: "absolute",
+    width: 90,
+  },
+  mapPin: {
+    alignItems: "center",
+    borderColor: "#fff",
+    borderRadius: 999,
+    borderWidth: 3,
+    height: 34,
+    justifyContent: "center",
+    width: 34,
+  },
+  pickupPin: {
+    backgroundColor: "#6d28d9",
+  },
+  destinationPin: {
+    backgroundColor: "#f59e0b",
+  },
+  driverPin: {
+    backgroundColor: "#10b981",
+  },
+  mapPinLabel: {
+    backgroundColor: "#fff",
+    borderRadius: 999,
+    color: "#4c1d95",
+    fontFamily: FONT.semiBold,
+    fontSize: 11,
+    fontWeight: "800",
+    maxWidth: 86,
+    overflow: "hidden",
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+  },
+  mapLegend: {
+    backgroundColor: "#fff",
+    borderRadius: 999,
+    bottom: 12,
+    left: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    position: "absolute",
+  },
+  mapLegendText: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontSize: 12,
+    fontWeight: "900",
+  },
+  walletPill: {
+    alignItems: "center",
+    backgroundColor: "#fff",
+    borderRadius: 8,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    left: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    position: "absolute",
+    right: 12,
+    top: 12,
+  },
+  walletLabel: {
+    color: "#6b7280",
+    fontFamily: FONT.semiBold,
+    fontSize: 12,
     fontWeight: "800",
   },
-  input: {
-    backgroundColor: "#f9f7f1",
-    borderColor: "#d8d0bf",
-    borderRadius: 7,
-    borderWidth: 1,
-    color: "#17231c",
-    flex: 1,
-    minHeight: 44,
-    paddingHorizontal: 12,
+  walletBalance: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontSize: 18,
+    fontWeight: "900",
   },
-  twoCols: {
+  quickActions: {
     flexDirection: "row",
     gap: 10,
+  },
+  flatAction: {
+    alignItems: "center",
+    backgroundColor: "#f5f3ff",
+    borderRadius: 8,
+    flex: 1,
+    flexDirection: "row",
+    gap: 7,
+    justifyContent: "center",
+    minHeight: 42,
+  },
+  flatActionText: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
+  },
+  configPanel: {
+    backgroundColor: "#fafafa",
+    borderColor: "#ede9fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 9,
+    padding: 12,
+  },
+  mainPanel: {
+    gap: 14,
+  },
+  panelHeading: {
+    alignItems: "flex-start",
+    flexDirection: "row",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  panelTitle: {
+    color: "#111827",
+    fontFamily: FONT.bold,
+    fontSize: 20,
+    fontWeight: "900",
+  },
+  sectionLabel: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
+    fontSize: 13,
+    fontWeight: "900",
+    textTransform: "uppercase",
+  },
+  mutedText: {
+    color: "#6b7280",
+    fontFamily: FONT.regular,
+    fontSize: 12,
+  },
+  fareBadge: {
+    backgroundColor: "#6d28d9",
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  fareBadgeText: {
+    color: "#fff",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
+  },
+  pickerBlock: {
+    gap: 8,
   },
   rowBetween: {
     alignItems: "center",
@@ -564,87 +973,236 @@ const styles = StyleSheet.create({
     gap: 10,
     justifyContent: "space-between",
   },
-  meta: {
-    color: "#68786f",
-    fontSize: 12,
+  textButton: {
+    alignItems: "center",
+    flexDirection: "row",
+    gap: 4,
   },
-  balance: {
-    color: "#1d6b4b",
+  textButtonText: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontSize: 12,
+    fontWeight: "900",
+  },
+  placeList: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  placeChip: {
+    backgroundColor: "#f5f3ff",
+    borderColor: "#ede9fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    minWidth: "47%",
+    padding: 10,
+  },
+  placeChipActive: {
+    backgroundColor: "#6d28d9",
+    borderColor: "#6d28d9",
+  },
+  placeName: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
+  },
+  placeNameActive: {
+    color: "#fff",
+  },
+  placeDetail: {
+    color: "#7c3aed",
+    fontFamily: FONT.regular,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  placeDetailActive: {
+    color: "#ddd6fe",
+  },
+  routeSummary: {
+    flexDirection: "row",
+    gap: 10,
+  },
+  routeMetric: {
+    backgroundColor: "#fafafa",
+    borderRadius: 8,
+    flex: 1,
+    padding: 12,
+  },
+  metricValue: {
+    color: "#111827",
+    fontFamily: FONT.bold,
     fontSize: 20,
-    fontWeight: "800",
+    fontWeight: "900",
+  },
+  metricLabel: {
+    color: "#6b7280",
+    fontFamily: FONT.regular,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  fareInput: {
+    color: "#111827",
+    fontFamily: FONT.bold,
+    fontSize: 20,
+    fontWeight: "900",
+    padding: 0,
   },
   primaryButton: {
     alignItems: "center",
-    backgroundColor: "#1d6b4b",
-    borderRadius: 7,
+    backgroundColor: "#6d28d9",
+    borderRadius: 8,
     flex: 1,
     flexDirection: "row",
     gap: 8,
     justifyContent: "center",
-    minHeight: 44,
-    paddingHorizontal: 12,
+    minHeight: 48,
+    paddingHorizontal: 14,
   },
   primaryButtonText: {
     color: "#fff",
-    fontWeight: "800",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
   },
   secondaryButton: {
     alignItems: "center",
-    backgroundColor: "#e3eee8",
-    borderRadius: 7,
+    backgroundColor: "#f5f3ff",
+    borderRadius: 8,
+    flex: 1,
     flexDirection: "row",
     gap: 8,
     justifyContent: "center",
-    minHeight: 40,
+    minHeight: 46,
     paddingHorizontal: 12,
   },
   secondaryButtonText: {
-    color: "#123b2a",
-    fontWeight: "800",
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
   },
-  qrBox: {
-    alignItems: "center",
-    backgroundColor: "#f4f7f5",
+  tripTicket: {
+    backgroundColor: "#f5f3ff",
     borderRadius: 8,
-    gap: 10,
-    padding: 16,
+    gap: 12,
+    padding: 14,
   },
-  secretText: {
-    color: "#12211a",
+  ticketTitle: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
     fontSize: 18,
     fontWeight: "900",
   },
-  empty: {
-    color: "#68786f",
+  statusDot: {
+    backgroundColor: "#10b981",
+    borderRadius: 999,
+    height: 14,
+    width: 14,
   },
-  rideItem: {
-    borderColor: "#e0dacd",
+  qrWrap: {
+    alignItems: "center",
+    backgroundColor: "#fff",
+    borderRadius: 8,
+    padding: 16,
+  },
+  secretText: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
+    fontSize: 17,
+    fontWeight: "900",
+    textAlign: "center",
+  },
+  emptyState: {
+    alignItems: "center",
+    backgroundColor: "#f5f3ff",
+    borderRadius: 8,
+    gap: 6,
+    padding: 18,
+  },
+  emptyTitle: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
+    fontSize: 16,
+    fontWeight: "900",
+  },
+  rideRow: {
+    alignItems: "center",
+    backgroundColor: "#fff",
+    borderColor: "#ede9fe",
     borderRadius: 8,
     borderWidth: 1,
-    gap: 8,
+    flexDirection: "row",
+    gap: 10,
     padding: 10,
   },
-  rideSelected: {
-    borderColor: "#1d6b4b",
-    backgroundColor: "#f0f7f3",
+  rideRowSelected: {
+    backgroundColor: "#f5f3ff",
+    borderColor: "#8b5cf6",
   },
-  rideRoute: {
-    color: "#17231c",
-    flex: 1,
-    fontWeight: "800",
-  },
-  badge: {
-    backgroundColor: "#eadcb5",
+  rideIcon: {
+    alignItems: "center",
+    backgroundColor: "#8b5cf6",
     borderRadius: 999,
-    color: "#5a4211",
+    height: 36,
+    justifyContent: "center",
+    width: 36,
+  },
+  rideInfo: {
+    flex: 1,
+    gap: 2,
+  },
+  rideTitle: {
+    color: "#111827",
+    fontFamily: FONT.bold,
+    fontSize: 15,
+    fontWeight: "900",
+  },
+  coordText: {
+    color: "#8b5cf6",
+    fontFamily: FONT.medium,
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  rideAside: {
+    alignItems: "flex-end",
+  },
+  rideFare: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontWeight: "900",
+  },
+  acceptButton: {
+    backgroundColor: "#6d28d9",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  acceptButtonText: {
+    color: "#fff",
+    fontFamily: FONT.bold,
     fontSize: 12,
-    fontWeight: "800",
-    overflow: "hidden",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    fontWeight: "900",
+  },
+  driverSheet: {
+    backgroundColor: "#fafafa",
+    borderRadius: 8,
+    gap: 10,
+    padding: 12,
+  },
+  buttonRow: {
+    flexDirection: "row",
+    gap: 10,
+  },
+  input: {
+    backgroundColor: "#fff",
+    borderColor: "#ddd6fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    color: "#111827",
+    fontFamily: FONT.regular,
+    minHeight: 46,
+    paddingHorizontal: 12,
   },
   scanner: {
-    backgroundColor: "#0f1914",
+    backgroundColor: "#111827",
     borderRadius: 8,
     minHeight: 320,
     overflow: "hidden",
@@ -654,12 +1212,12 @@ const styles = StyleSheet.create({
     minHeight: 320,
   },
   webScannerFallback: {
-    gap: 10,
+    gap: 8,
     padding: 18,
   },
   closeButton: {
     alignItems: "center",
-    backgroundColor: "#17231c",
+    backgroundColor: "#6d28d9",
     borderRadius: 20,
     height: 40,
     justifyContent: "center",
@@ -668,8 +1226,15 @@ const styles = StyleSheet.create({
     top: 12,
     width: 40,
   },
+  logPanel: {
+    backgroundColor: "#fafafa",
+    borderRadius: 8,
+    gap: 5,
+    padding: 12,
+  },
   logLine: {
-    color: "#314139",
+    color: "#4b5563",
+    fontFamily: FONT.regular,
     fontSize: 12,
   },
 });
