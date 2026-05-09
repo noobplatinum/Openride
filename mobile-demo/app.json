@@ -21,7 +21,8 @@
         "backgroundColor": "#f6f3ec"
       },
       "edgeToEdgeEnabled": true,
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "com.anonymous.openridep2pdemo"
     },
     "web": {
       "favicon": "./assets/favicon.png"

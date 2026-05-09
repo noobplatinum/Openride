@@ -23,6 +23,17 @@ import {
   TextInput,
   View,
 } from "react-native";
+
+if (Platform.OS !== "web") {
+  const webrtc = require("react-native-webrtc");
+  // Polyfill WebRTC for GunDB to support true P2P on native
+  // @ts-ignore
+  window.RTCPeerConnection = window.RTCPeerConnection || webrtc.RTCPeerConnection;
+  // @ts-ignore
+  window.RTCIceCandidate = window.RTCIceCandidate || webrtc.RTCIceCandidate;
+  // @ts-ignore
+  window.RTCSessionDescription = window.RTCSessionDescription || webrtc.RTCSessionDescription;
+}
 import QRCode from "react-native-qrcode-svg";
 
 import {
