@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-$script:WslDistro = if ($env:OPENRIDE_WSL_DISTRO) { $env:OPENRIDE_WSL_DISTRO } else { "Ubuntu-22.04" }
+$script:WslDistro = if ($env:OPENRIDE_WSL_DISTRO) { $env:OPENRIDE_WSL_DISTRO } else { "Ubuntu" }
 
 function ConvertTo-BashSingleQuotedString {
     param(
