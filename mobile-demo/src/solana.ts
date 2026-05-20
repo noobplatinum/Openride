@@ -25,6 +25,14 @@ export function deriveRidePda(passenger: PublicKey) {
   return PublicKey.findProgramAddressSync([Buffer.from("ride"), passenger.toBuffer()], PROGRAM_ID)[0];
 }
 
+export function deriveDaoConfigPda() {
+  return PublicKey.findProgramAddressSync([Buffer.from("dao-config")], PROGRAM_ID)[0];
+}
+
+export function deriveTreasuryPda() {
+  return PublicKey.findProgramAddressSync([Buffer.from("treasury")], PROGRAM_ID)[0];
+}
+
 function writeU64Le(value: number) {
   const buffer = Buffer.alloc(8);
   buffer.writeBigUInt64LE(BigInt(value), 0);
@@ -109,6 +117,8 @@ export async function completeRide({
   if (!secret) throw new Error("Secret kosong. Scan QR atau paste secret passenger dulu.");
 
   const ridePda = deriveRidePda(passenger);
+  const daoConfigPda = deriveDaoConfigPda();
+  const treasuryPda = deriveTreasuryPda();
   const data = Buffer.concat([COMPLETE_RIDE_DISCRIMINATOR, encodeAnchorString(secret)]);
 
   const instruction = new TransactionInstruction({
@@ -117,6 +127,8 @@ export async function completeRide({
       { pubkey: driver.publicKey, isSigner: true, isWritable: true },
       { pubkey: passenger, isSigner: false, isWritable: false },
       { pubkey: ridePda, isSigner: false, isWritable: true },
+      { pubkey: daoConfigPda, isSigner: false, isWritable: false },
+      { pubkey: treasuryPda, isSigner: false, isWritable: true },
     ],
     data,
   });

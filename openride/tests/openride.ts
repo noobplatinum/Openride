@@ -19,6 +19,14 @@ describe("openride", () => {
   const fare = new anchor.BN(1 * anchor.web3.LAMPORTS_PER_SOL);
   const preimage = "my_secret_ride_code_123";
   let hashLock: number[];
+  const [daoConfigPda] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("dao-config")],
+    program.programId,
+  );
+  const [treasuryPda] = anchor.web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("treasury")],
+    program.programId,
+  );
 
   before(async () => {
     // Airdrop SOL to passenger and driver to cover fees and fare
@@ -39,6 +47,20 @@ describe("openride", () => {
       lastValidBlockHeight: latestBlockHash2.lastValidBlockHeight,
       signature: rx2,
     });
+
+    try {
+      await program.account.daoConfig.fetch(daoConfigPda);
+    } catch {
+      await program.methods
+        .initializeDao(250, new anchor.BN(40), new anchor.BN(0), new anchor.BN(0))
+        .accounts({
+          daoConfig: daoConfigPda,
+          treasury: treasuryPda,
+          admin: provider.wallet.publicKey,
+          systemProgram: anchor.web3.SystemProgram.programId,
+        })
+        .rpc();
+    }
   });
 
   it("Requests a Ride (Passenger escrows fare and creates Hash-Lock)", async () => {
@@ -91,6 +113,8 @@ describe("openride", () => {
           rideAccount: ridePda,
           driver: driver.publicKey,
           passenger: passenger.publicKey,
+          daoConfig: daoConfigPda,
+          treasury: treasuryPda,
         })
         .signers([driver])
         .rpc();
@@ -118,6 +142,8 @@ describe("openride", () => {
         rideAccount: ridePda,
         driver: driver.publicKey,
         passenger: passenger.publicKey,
+        daoConfig: daoConfigPda,
+        treasury: treasuryPda,
       })
       .signers([driver])
       .rpc();

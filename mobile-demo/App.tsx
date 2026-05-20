@@ -52,8 +52,21 @@ import {
   requestRide,
   shortAddress,
 } from "./src/solana";
+import {
+  castVote,
+  createProposal,
+  executeProposal,
+  fetchDaoConfig,
+  fetchProposals,
+  fetchTreasuryBalance,
+  initializeDao,
+  DaoConfigView,
+  ProposalView,
+  TreasuryView,
+} from "./src/dao";
 
-type Role = "passenger" | "driver";
+type Role = "passenger" | "driver" | "dao";
+type DaoActor = "passenger" | "driver";
 
 type Place = {
   id: string;
@@ -131,6 +144,10 @@ function solToLamports(sol: string) {
     throw new Error("Fare harus lebih besar dari 0 SOL.");
   }
   return Math.round(normalized * LAMPORTS_PER_SOL);
+}
+
+function lamportsToSol(lamports: number) {
+  return lamports / LAMPORTS_PER_SOL;
 }
 
 function distanceKm(a: Pick<Place, "lat" | "lng">, b: Pick<Place, "lat" | "lng">) {
@@ -219,6 +236,17 @@ export default function App() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [networkOpen, setNetworkOpen] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
+  const [daoActor, setDaoActor] = useState<DaoActor>("passenger");
+  const [daoConfig, setDaoConfig] = useState<DaoConfigView | null>(null);
+  const [daoTreasury, setDaoTreasury] = useState<TreasuryView | null>(null);
+  const [daoProposals, setDaoProposals] = useState<ProposalView[]>([]);
+  const [daoError, setDaoError] = useState("");
+  const [daoSlot, setDaoSlot] = useState(0);
+  const [daoFormTitle, setDaoFormTitle] = useState("");
+  const [daoFormDescription, setDaoFormDescription] = useState("");
+  const [daoFormType, setDaoFormType] = useState<"fee" | "treasury" | "min_fare" | "voting_period">("fee");
+  const [daoFormValue, setDaoFormValue] = useState("");
+  const [daoFormRecipient, setDaoFormRecipient] = useState("");
 
   const connection = useMemo(() => new Connection(rpcUrl.trim(), "confirmed"), [rpcUrl]);
   const gun = useMemo(() => makeGun(relayUrl.trim()), [relayUrl]);
@@ -227,13 +255,29 @@ export default function App() {
     [rides, selectedRideId],
   );
 
-  const wallet = role === "passenger" ? passengerWallet : driverWallet;
-  const balance = role === "passenger" ? passengerBalance : driverBalance;
+  const daoWallet = daoActor === "passenger" ? passengerWallet : driverWallet;
+  const daoBalance = daoActor === "passenger" ? passengerBalance : driverBalance;
+  const wallet = role === "passenger" ? passengerWallet : role === "driver" ? driverWallet : daoWallet;
+  const balance = role === "passenger" ? passengerBalance : role === "driver" ? driverBalance : daoBalance;
   const openRides = rides.filter((ride) => ride.status !== "completed");
   const routeKm = distanceKm(pickupPlace, destinationPlace);
   const driverDistance = selectedRide
     ? distanceKm(DRIVER_POINT, { lat: selectedRide.pickupLat, lng: selectedRide.pickupLng })
     : 0;
+  const walletLabel =
+    role === "passenger"
+      ? "Passenger wallet"
+      : role === "driver"
+        ? "Driver wallet"
+        : `DAO wallet (${daoActor})`;
+  const daoValuePlaceholder =
+    daoFormType === "fee"
+      ? "Fee change (basis points)"
+      : daoFormType === "treasury"
+        ? "Treasury spend (SOL)"
+        : daoFormType === "min_fare"
+          ? "Min fare (SOL)"
+          : "Voting period (slots)";
 
   const pushLog = useCallback((message: string) => {
     const stamp = new Date().toLocaleTimeString();
@@ -253,9 +297,36 @@ export default function App() {
     }
   }, [connection, driverWallet.publicKey, passengerWallet.publicKey]);
 
+  const refreshDao = useCallback(async () => {
+    try {
+      setDaoError("");
+      const [config, treasury, proposals, slot] = await Promise.all([
+        fetchDaoConfig(connection),
+        fetchTreasuryBalance(connection),
+        fetchProposals(connection),
+        connection.getSlot("confirmed"),
+      ]);
+      setDaoConfig(config);
+      setDaoTreasury(treasury);
+      setDaoProposals(proposals);
+      setDaoSlot(slot);
+    } catch (error) {
+      setDaoConfig(null);
+      setDaoTreasury(null);
+      setDaoProposals([]);
+      setDaoError((error as Error).message);
+    }
+  }, [connection]);
+
   useEffect(() => {
     refreshBalances();
   }, [refreshBalances]);
+
+  useEffect(() => {
+    if (role === "dao") {
+      refreshDao();
+    }
+  }, [refreshDao, role]);
 
   useEffect(() => {
     const unsubscribe = subscribeToRides(gun, (rawRide) => {
@@ -293,8 +364,10 @@ export default function App() {
 
   async function fundCurrentWallet() {
     await runTask("Airdrop wallet", async () => {
-      const sig = await fundDemoWallet(connection, wallet.publicKey, role === "passenger" ? 3 : 1);
-      pushLog(`${role} funded: ${sig.slice(0, 10)}...`);
+      const sol = role === "passenger" ? 3 : role === "driver" ? 1 : 1;
+      const sig = await fundDemoWallet(connection, wallet.publicKey, sol);
+      const label = role === "dao" ? "dao" : role;
+      pushLog(`${label} funded: ${sig.slice(0, 10)}...`);
     });
   }
 
@@ -391,6 +464,118 @@ export default function App() {
     });
   }
 
+  async function initializeDaoConfig() {
+    await runTask("Initialize DAO", async () => {
+      const { signature } = await initializeDao({
+        connection,
+        admin: daoWallet,
+        feeBasisPoints: 250,
+        votingPeriodSlots: 40,
+        minStakeToPropose: 0,
+        minFareLamports: solToLamports("0.05"),
+      });
+      pushLog(`DAO initialized: ${signature.slice(0, 10)}...`);
+      await refreshDao();
+    });
+  }
+
+  function proposalTypeToCode(type: "fee" | "treasury" | "min_fare" | "voting_period") {
+    if (type === "fee") return 0;
+    if (type === "treasury") return 1;
+    if (type === "min_fare") return 2;
+    return 3;
+  }
+
+  function proposalTypeLabel(type: number) {
+    if (type === 0) return "Fee change";
+    if (type === 1) return "Treasury spend";
+    if (type === 2) return "Min fare";
+    if (type === 3) return "Voting period";
+    return "Unknown";
+  }
+
+  function proposalStatusLabel(status: number) {
+    if (status === 0) return "Active";
+    if (status === 1) return "Passed";
+    if (status === 2) return "Rejected";
+    if (status === 3) return "Executed";
+    return "Unknown";
+  }
+
+  function proposalValueLabel(proposal: ProposalView) {
+    if (proposal.proposalType === 0) return `${proposal.proposedValue} bps`;
+    if (proposal.proposalType === 1 || proposal.proposalType === 2) {
+      return `${lamportsToSol(proposal.proposedValue).toFixed(3)} SOL`;
+    }
+    if (proposal.proposalType === 3) return `${proposal.proposedValue} slots`;
+    return String(proposal.proposedValue);
+  }
+
+  async function handleCreateProposal() {
+    await runTask("Create proposal", async () => {
+      if (!daoFormTitle.trim()) throw new Error("Judul proposal wajib.");
+      if (!daoFormDescription.trim()) throw new Error("Deskripsi proposal wajib.");
+
+      const numericValue = Number(daoFormValue || "0");
+      if (!Number.isFinite(numericValue) || numericValue <= 0) {
+        throw new Error("Nilai proposal harus lebih besar dari 0.");
+      }
+
+      const proposedValue =
+        daoFormType === "fee"
+          ? Math.round(numericValue)
+          : daoFormType === "treasury" || daoFormType === "min_fare"
+            ? solToLamports(String(numericValue))
+            : Math.round(numericValue);
+
+      const recipient =
+        daoFormType === "treasury" && daoFormRecipient.trim()
+          ? new PublicKey(daoFormRecipient.trim())
+          : daoWallet.publicKey;
+
+      const { signature } = await createProposal({
+        connection,
+        proposer: daoWallet,
+        title: daoFormTitle.trim(),
+        description: daoFormDescription.trim(),
+        proposalType: proposalTypeToCode(daoFormType),
+        proposedValue,
+        recipient,
+      });
+      pushLog(`Proposal created: ${signature.slice(0, 10)}...`);
+      setDaoFormTitle("");
+      setDaoFormDescription("");
+      setDaoFormValue("");
+      setDaoFormRecipient("");
+      await refreshDao();
+    });
+  }
+
+  async function handleCastVote(proposal: ProposalView, choice: boolean) {
+    await runTask("Cast vote", async () => {
+      const { signature } = await castVote({
+        connection,
+        voter: daoWallet,
+        proposal: proposal.address,
+        choice,
+      });
+      pushLog(`Vote submitted: ${signature.slice(0, 10)}...`);
+      await refreshDao();
+    });
+  }
+
+  async function handleExecuteProposal(proposal: ProposalView) {
+    await runTask("Execute proposal", async () => {
+      const { signature } = await executeProposal({
+        connection,
+        executor: daoWallet,
+        proposal: proposal.address,
+      });
+      pushLog(`Proposal executed: ${signature.slice(0, 10)}...`);
+      await refreshDao();
+    });
+  }
+
   function resetDemo() {
     setPassengerWallet(Keypair.generate());
     setDriverWallet(Keypair.generate());
@@ -431,25 +616,29 @@ export default function App() {
           },
           { label: DRIVER_POINT.name, lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
         ]
-      : selectedRide
-        ? [
-            { label: selectedRide.pickup, lat: selectedRide.pickupLat, lng: selectedRide.pickupLng, tone: "pickup" },
-            {
-              label: selectedRide.destination,
-              lat: selectedRide.destinationLat,
-              lng: selectedRide.destinationLng,
-              tone: "destination",
-            },
-            { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
-          ]
+      : role === "driver"
+        ? selectedRide
+          ? [
+              { label: selectedRide.pickup, lat: selectedRide.pickupLat, lng: selectedRide.pickupLng, tone: "pickup" },
+              {
+                label: selectedRide.destination,
+                lat: selectedRide.destinationLat,
+                lng: selectedRide.destinationLng,
+                tone: "destination",
+              },
+              { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
+            ]
+          : [
+              { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
+              ...openRides.slice(0, 3).map((ride) => ({
+                label: ride.pickup,
+                lat: ride.pickupLat,
+                lng: ride.pickupLng,
+                tone: "pickup" as const,
+              })),
+            ]
         : [
-            { label: "You", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
-            ...openRides.slice(0, 3).map((ride) => ({
-              label: ride.pickup,
-              lat: ride.pickupLat,
-              lng: ride.pickupLng,
-              tone: "pickup" as const,
-            })),
+            { label: "Governance", lat: DRIVER_POINT.lat, lng: DRIVER_POINT.lng, tone: "driver" },
           ];
 
   const qrPayload = activeRide
@@ -498,12 +687,22 @@ export default function App() {
             <Ionicons name="car-sport" size={17} color={role === "driver" ? "#6d28d9" : "#fff"} />
             <Text style={[styles.roleText, role === "driver" && styles.roleTextActive]}>Driver</Text>
           </Pressable>
+          <Pressable
+            style={[styles.roleButton, role === "dao" && styles.roleActive]}
+            onPress={() => setRole("dao")}
+          >
+            <Ionicons name="stats-chart" size={17} color={role === "dao" ? "#6d28d9" : "#fff"} />
+            <Text style={[styles.roleText, role === "dao" && styles.roleTextActive]}>DAO</Text>
+          </Pressable>
         </View>
 
         <View style={styles.mapSection}>
-          <DemoMap points={activeMapPoints} selectedRide={role === "driver" ? selectedRide : activeRide} />
+          <DemoMap
+            points={activeMapPoints}
+            selectedRide={role === "driver" ? selectedRide : role === "passenger" ? activeRide : null}
+          />
           <View style={styles.walletPill}>
-            <Text style={styles.walletLabel}>{role === "passenger" ? "Passenger" : "Driver"} wallet</Text>
+            <Text style={styles.walletLabel}>{walletLabel}</Text>
             <Text style={styles.walletBalance}>{balance.toFixed(3)} SOL</Text>
           </View>
         </View>
@@ -593,7 +792,7 @@ export default function App() {
               </View>
             ) : null}
           </View>
-        ) : (
+        ) : role === "driver" ? (
           <View style={styles.mainPanel}>
             <View style={styles.panelHeading}>
               <View>
@@ -678,6 +877,241 @@ export default function App() {
                 </View>
               </View>
             ) : null}
+          </View>
+        ) : (
+          <View style={styles.mainPanel}>
+            <View style={styles.panelHeading}>
+              <View>
+                <Text style={styles.panelTitle}>DAO governance</Text>
+                <Text style={styles.mutedText}>Community settings, treasury, and proposals.</Text>
+              </View>
+              <Pressable style={styles.secondaryButton} onPress={refreshDao} disabled={!!busy}>
+                <Ionicons name="refresh" size={18} color="#6d28d9" />
+                <Text style={styles.secondaryButtonText}>Refresh</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.daoSwitch}>
+              <Text style={styles.sectionLabel}>DAO wallet</Text>
+              <View style={styles.daoSwitchRow}>
+                <Pressable
+                  style={[styles.daoChip, daoActor === "passenger" && styles.daoChipActive]}
+                  onPress={() => setDaoActor("passenger")}
+                >
+                  <Text style={[styles.daoChipText, daoActor === "passenger" && styles.daoChipTextActive]}>Passenger</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.daoChip, daoActor === "driver" && styles.daoChipActive]}
+                  onPress={() => setDaoActor("driver")}
+                >
+                  <Text style={[styles.daoChipText, daoActor === "driver" && styles.daoChipTextActive]}>Driver</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {!daoConfig ? (
+              <View style={styles.daoEmpty}>
+                <Text style={styles.panelTitle}>DAO belum diinisialisasi</Text>
+                <Text style={styles.mutedText}>Inisialisasi DAO sekali sebelum membuat proposal.</Text>
+                <Pressable style={styles.primaryButton} onPress={initializeDaoConfig} disabled={!!busy}>
+                  {busy === "Initialize DAO" ? (
+                    <ActivityIndicator color="#fff" />
+                  ) : (
+                    <Ionicons name="flash" size={18} color="#fff" />
+                  )}
+                  <Text style={styles.primaryButtonText}>Initialize DAO</Text>
+                </Pressable>
+                {daoError ? <Text style={styles.errorText}>{daoError}</Text> : null}
+              </View>
+            ) : (
+              <>
+                <View style={styles.daoMetrics}>
+                  <View style={styles.daoMetricCard}>
+                    <Text style={styles.daoMetricLabel}>Fee</Text>
+                    <Text style={styles.daoMetricValue}>{(daoConfig.feeBasisPoints / 100).toFixed(2)}%</Text>
+                    <Text style={styles.daoMetricHint}>{daoConfig.feeBasisPoints} bps</Text>
+                  </View>
+                  <View style={styles.daoMetricCard}>
+                    <Text style={styles.daoMetricLabel}>Treasury</Text>
+                    <Text style={styles.daoMetricValue}>
+                      {lamportsToSol(daoTreasury?.balanceLamports ?? 0).toFixed(3)} SOL
+                    </Text>
+                    <Text style={styles.daoMetricHint}>
+                      Collected {lamportsToSol(daoTreasury?.totalCollectedLamports ?? 0).toFixed(3)} SOL
+                    </Text>
+                  </View>
+                  <View style={styles.daoMetricCard}>
+                    <Text style={styles.daoMetricLabel}>Proposals</Text>
+                    <Text style={styles.daoMetricValue}>{daoConfig.proposalCount}</Text>
+                    <Text style={styles.daoMetricHint}>
+                      Active {daoProposals.filter((proposal) => proposal.status === 0).length}
+                    </Text>
+                  </View>
+                  <View style={styles.daoMetricCard}>
+                    <Text style={styles.daoMetricLabel}>Voting window</Text>
+                    <Text style={styles.daoMetricValue}>{daoConfig.votingPeriodSlots} slots</Text>
+                    <Text style={styles.daoMetricHint}>
+                      Min stake {lamportsToSol(daoConfig.minStakeToPropose).toFixed(2)} SOL
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.daoSection}>
+                  <Text style={styles.sectionLabel}>Create proposal</Text>
+                  <View style={styles.daoTypeRow}>
+                    <Pressable
+                      style={[styles.daoChip, daoFormType === "fee" && styles.daoChipActive]}
+                      onPress={() => setDaoFormType("fee")}
+                    >
+                      <Text style={[styles.daoChipText, daoFormType === "fee" && styles.daoChipTextActive]}>Fee</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.daoChip, daoFormType === "treasury" && styles.daoChipActive]}
+                      onPress={() => setDaoFormType("treasury")}
+                    >
+                      <Text style={[styles.daoChipText, daoFormType === "treasury" && styles.daoChipTextActive]}>Treasury</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.daoChip, daoFormType === "min_fare" && styles.daoChipActive]}
+                      onPress={() => setDaoFormType("min_fare")}
+                    >
+                      <Text style={[styles.daoChipText, daoFormType === "min_fare" && styles.daoChipTextActive]}>Min fare</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.daoChip, daoFormType === "voting_period" && styles.daoChipActive]}
+                      onPress={() => setDaoFormType("voting_period")}
+                    >
+                      <Text
+                        style={[
+                          styles.daoChipText,
+                          daoFormType === "voting_period" && styles.daoChipTextActive,
+                        ]}
+                      >
+                        Voting period
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <TextInput
+                    value={daoFormTitle}
+                    onChangeText={setDaoFormTitle}
+                    style={styles.input}
+                    placeholder="Proposal title"
+                  />
+                  <TextInput
+                    value={daoFormDescription}
+                    onChangeText={setDaoFormDescription}
+                    style={[styles.input, styles.textArea]}
+                    placeholder="Proposal description"
+                    multiline
+                  />
+                  <TextInput
+                    value={daoFormValue}
+                    onChangeText={setDaoFormValue}
+                    style={styles.input}
+                    placeholder={daoValuePlaceholder}
+                    keyboardType={daoFormType === "voting_period" || daoFormType === "fee" ? "number-pad" : "decimal-pad"}
+                  />
+                  {daoFormType === "treasury" ? (
+                    <TextInput
+                      value={daoFormRecipient}
+                      onChangeText={setDaoFormRecipient}
+                      style={styles.input}
+                      placeholder="Recipient address (optional)"
+                    />
+                  ) : null}
+                  <Pressable style={styles.primaryButton} onPress={handleCreateProposal} disabled={!!busy}>
+                    {busy === "Create proposal" ? (
+                      <ActivityIndicator color="#fff" />
+                    ) : (
+                      <Ionicons name="add-circle" size={18} color="#fff" />
+                    )}
+                    <Text style={styles.primaryButtonText}>Create proposal</Text>
+                  </Pressable>
+                </View>
+
+                <View style={styles.daoSection}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.sectionLabel}>Proposals</Text>
+                    <Text style={styles.mutedText}>{daoProposals.length} total</Text>
+                  </View>
+                  {daoProposals.length === 0 ? (
+                    <View style={styles.emptyState}>
+                      <Ionicons name="document-text" size={22} color="#8b5cf6" />
+                      <Text style={styles.emptyTitle}>No proposals yet</Text>
+                      <Text style={styles.mutedText}>Create the first DAO proposal above.</Text>
+                    </View>
+                  ) : (
+                    daoProposals.map((proposal) => {
+                      const remainingSlots = Math.max(0, proposal.deadlineSlot - daoSlot);
+                      const canVote = proposal.status === 0 && daoSlot < proposal.deadlineSlot;
+                      const canExecute = proposal.status === 0 && daoSlot >= proposal.deadlineSlot;
+
+                      return (
+                        <View key={proposal.address.toBase58()} style={styles.proposalCard}>
+                          <View style={styles.rowBetween}>
+                            <Text style={styles.proposalTitle}>{proposal.title}</Text>
+                            <View
+                              style={[
+                                styles.statusPill,
+                                proposal.status === 0 && styles.statusPillActive,
+                                proposal.status === 2 && styles.statusPillRejected,
+                                proposal.status === 3 && styles.statusPillExecuted,
+                              ]}
+                            >
+                              <Text style={styles.statusText}>{proposalStatusLabel(proposal.status)}</Text>
+                            </View>
+                          </View>
+                          <Text style={styles.mutedText}>{proposal.description}</Text>
+                          <Text style={styles.proposalMeta}>
+                            {proposalTypeLabel(proposal.proposalType)} • {proposalValueLabel(proposal)}
+                          </Text>
+                          <Text style={styles.proposalMeta}>
+                            For {lamportsToSol(proposal.votesFor).toFixed(2)} SOL • Against {lamportsToSol(proposal.votesAgainst).toFixed(2)} SOL
+                          </Text>
+                          <Text style={styles.proposalMeta}>
+                            Deadline slot {proposal.deadlineSlot} • {remainingSlots} slots left
+                          </Text>
+                          {canVote || canExecute ? (
+                            <View style={styles.buttonRow}>
+                              {canVote ? (
+                                <>
+                                  <Pressable
+                                    style={styles.secondaryButton}
+                                    onPress={() => handleCastVote(proposal, true)}
+                                    disabled={!!busy}
+                                  >
+                                    <Ionicons name="thumbs-up" size={16} color="#6d28d9" />
+                                    <Text style={styles.secondaryButtonText}>Vote for</Text>
+                                  </Pressable>
+                                  <Pressable
+                                    style={styles.secondaryButton}
+                                    onPress={() => handleCastVote(proposal, false)}
+                                    disabled={!!busy}
+                                  >
+                                    <Ionicons name="thumbs-down" size={16} color="#6d28d9" />
+                                    <Text style={styles.secondaryButtonText}>Vote against</Text>
+                                  </Pressable>
+                                </>
+                              ) : null}
+                              {canExecute ? (
+                                <Pressable
+                                  style={styles.primaryButton}
+                                  onPress={() => handleExecuteProposal(proposal)}
+                                  disabled={!!busy}
+                                >
+                                  <Ionicons name="checkmark-circle" size={18} color="#fff" />
+                                  <Text style={styles.primaryButtonText}>Execute</Text>
+                                </Pressable>
+                              ) : null}
+                            </View>
+                          ) : null}
+                        </View>
+                      );
+                    })
+                  )}
+                </View>
+              </>
+            )}
           </View>
         )}
 
@@ -939,6 +1373,81 @@ const styles = StyleSheet.create({
   },
   mainPanel: {
     gap: 14,
+  },
+  daoSwitch: {
+    gap: 8,
+  },
+  daoSwitchRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  daoChip: {
+    backgroundColor: "#f5f3ff",
+    borderColor: "#ddd6fe",
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  daoChipActive: {
+    backgroundColor: "#6d28d9",
+    borderColor: "#6d28d9",
+  },
+  daoChipText: {
+    color: "#6d28d9",
+    fontFamily: FONT.bold,
+    fontSize: 12,
+    fontWeight: "900",
+  },
+  daoChipTextActive: {
+    color: "#fff",
+  },
+  daoEmpty: {
+    backgroundColor: "#f5f3ff",
+    borderRadius: 8,
+    gap: 8,
+    padding: 14,
+  },
+  daoMetrics: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  daoMetricCard: {
+    backgroundColor: "#fafafa",
+    borderColor: "#ede9fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    flexBasis: "48%",
+    flexGrow: 1,
+    gap: 4,
+    padding: 12,
+  },
+  daoMetricLabel: {
+    color: "#6b7280",
+    fontFamily: FONT.semiBold,
+    fontSize: 11,
+    fontWeight: "800",
+    textTransform: "uppercase",
+  },
+  daoMetricValue: {
+    color: "#111827",
+    fontFamily: FONT.bold,
+    fontSize: 18,
+    fontWeight: "900",
+  },
+  daoMetricHint: {
+    color: "#6b7280",
+    fontFamily: FONT.regular,
+    fontSize: 11,
+  },
+  daoSection: {
+    gap: 10,
+  },
+  daoTypeRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
   },
   panelHeading: {
     alignItems: "flex-start",
@@ -1211,6 +1720,57 @@ const styles = StyleSheet.create({
     fontFamily: FONT.regular,
     minHeight: 46,
     paddingHorizontal: 12,
+  },
+  textArea: {
+    minHeight: 88,
+    paddingTop: 12,
+    textAlignVertical: "top",
+  },
+  proposalCard: {
+    backgroundColor: "#fff",
+    borderColor: "#ede9fe",
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 6,
+    padding: 12,
+  },
+  proposalTitle: {
+    color: "#111827",
+    flex: 1,
+    fontFamily: FONT.bold,
+    fontSize: 16,
+    fontWeight: "900",
+  },
+  proposalMeta: {
+    color: "#6b7280",
+    fontFamily: FONT.regular,
+    fontSize: 12,
+  },
+  statusPill: {
+    backgroundColor: "#e5e7eb",
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  statusPillActive: {
+    backgroundColor: "#ddd6fe",
+  },
+  statusPillRejected: {
+    backgroundColor: "#fee2e2",
+  },
+  statusPillExecuted: {
+    backgroundColor: "#dcfce7",
+  },
+  statusText: {
+    color: "#4c1d95",
+    fontFamily: FONT.bold,
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  errorText: {
+    color: "#b91c1c",
+    fontFamily: FONT.medium,
+    fontSize: 12,
   },
   scanner: {
     backgroundColor: "#111827",
